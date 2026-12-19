@@ -20,6 +20,11 @@ on:
         type: boolean
         default: false
 
+env:
+  APP_ID: com.maniscat2.sm64coopdx32bits
+  PKG_ID: com.maniscat2.sm64coopdx32bits.fps
+  APP_NAME: "SM64 CoopDX 32-bit FPS"
+
 permissions:
   contents: write
 
@@ -80,19 +85,15 @@ jobs:
             -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-24 -DBUILD_SHARED_LIBS=OFF \
             -DNO_TESTS=ON -DNO_SERVER=ON -DCMAKE_BUILD_TYPE=Release > /dev/null
           cmake --build jbuild -j$(nproc) > /dev/null
-          git clone -q --depth 1 https://github.com/coop-deluxe/coopnet.git
-          python3 - << 'PYEOF'
+          git clone -q https://github.com/coop-deluxe/coopnet.git
+          git -C coopnet checkout -q 9d9b3dd
+          python3 - << 'PYNET'
           import pathlib
           h = pathlib.Path('coopnet/common/mpacket.hpp'); t = h.read_text()
           assert 'std::size_t hash;' in t and 'mVoidDataSize - sizeof(std::size_t)' in t
           t = t.replace('std::size_t hash;', 'uint64_t hash;').replace('mVoidDataSize - sizeof(std::size_t)', 'mVoidDataSize - sizeof(uint64_t)')
           h.write_text(t)
-          c = pathlib.Path('coopnet/common/client.cpp'); s = c.read_text()
-          old = '    mConnection->Begin(nullptr);\n'
-          assert old in s
-          s = s.replace(old, old + '    LOG_INFO("INFO packet: sizeof %d, hash %llx", (int) sizeof(MPacketInfoData), (unsigned long long) hashFile());\n', 1)
-          c.write_text(s)
-          PYEOF
+          PYNET
           (cd coopnet && make lib CXX="$TC/armv7a-linux-androideabi24-clang++" \
             CXXFLAGS="-Wno-unused-function -std=c++11 -fPIC -DJUICE_STATIC -O2" LIBS="" && \
             $TC/llvm-ar rcs bin/libcoopnet.a bin/o/common/*.o && \
@@ -222,6 +223,7 @@ jobs:
           #include <ucontext.h>
           #include <sys/prctl.h>
           #include <sys/syscall.h>
+          #include <time.h>
 
           #define CL_DIR "/storage/emulated/0/com.maniscat2.sm64coopdx/"
 
@@ -310,10 +312,36 @@ jobs:
 
           __attribute__((constructor)) static void cl_init(void) {
               int lf = open(CL_DIR "game_log.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+              if (lf < 0) { lf = open("/sdcard/game_log.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644); }
               if (lf >= 0) {
-                  dup2(lf, 1); dup2(lf, 2); close(lf);
+                  dup2(lf, STDOUT_FILENO);
+                  dup2(lf, STDERR_FILENO);
+                  close(lf);
                   setvbuf(stdout, NULL, _IOLBF, 0);
                   setvbuf(stderr, NULL, _IONBF, 0);
+
+                  char stamp[64] = "unknown-time";
+                  char processName[32] = {0};
+                  char header[512];
+                  time_t now = time(NULL);
+                  struct tm localTime = {0};
+                  localtime_r(&now, &localTime);
+                  strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &localTime);
+                  prctl(PR_GET_NAME, (unsigned long) processName, 0, 0, 0);
+          #if defined(__arm__)
+                  const char *arch = "ARMv7";
+          #elif defined(__aarch64__)
+                  const char *arch = "ARM64";
+          #else
+                  const char *arch = "Android";
+          #endif
+                  snprintf(header, sizeof(header),
+                      "\n============================================================\n"
+                      "[SESSION] SM64 CoopDX | %s | %s | pid=%d tid=%d\n"
+                      "[SESSION] process=%s | log=game_log.txt | crash=crash_native.txt\n"
+                      "============================================================\n",
+                      stamp, arch, (int)getpid(), (int)syscall(__NR_gettid), processName);
+                  cl_put(STDOUT_FILENO, header);
               }
               struct sigaction sa;
               memset(&sa, 0, sizeof sa);
@@ -371,7 +399,7 @@ jobs:
                   "            if (!TRIGGER_DETECT(size)) continue;\n")
           new1 = ("            size = configControlElements[i].size * 100;\n"
                   "            // la base del joystick se dibuja ~2.5 veces mas grande que su zona tactil original\n"
-                  "            s32 hitSize = (controlElements[i].type == Joystick) ? size * 2 : size;\n"
+                  "            s32 hitSize = (controlElements[i].type == Joystick) ? size * 2.5 : size;\n"
                   "            if (!TRIGGER_DETECT(hitSize)) continue;\n")
           assert t.count(old1) == 1
           t = t.replace(old1, new1)
@@ -436,7 +464,7 @@ jobs:
                 '    sPerfTicks++;\n')
 
           patch('src/pc/pc_main.c',
-                '    // compute and update the frame rate every second\n',
+                '    // compute and update the frame rate every 10 rendered frames\n',
                 '    {\n'
                 '        f64 perfNow = clock_elapsed_f64();\n'
                 '        if (sPerfStart == 0) {\n'
@@ -453,101 +481,10 @@ jobs:
                 '            gDbgFlushTime = 0; gDbgDraws = 0; gDbgTris = 0;\n'
                 '        }\n'
                 '    }\n\n'
-                '    // compute and update the frame rate every second\n')
+                '    // compute and update the frame rate every 10 rendered frames\n')
           PYEOF
           git diff --stat
 
-      - name: Optimizacion - subida de vertices con buffer persistente
-        run: |
-          python3 - << 'PYEOF'
-          import os, pathlib
-
-          def patch(path, old, new):
-              p = pathlib.Path(path); t = p.read_text()
-              assert t.count(old) == 1, (path, old[:50])
-              p.write_text(t.replace(old, new))
-
-          F = 'src/pc/gfx/gfx_opengl.c'
-          APP = os.environ.get('APP_ID', 'com.maniscat2.sm64coopdx')
-
-          patch(F, '#include <stdint.h>\n#include <stdbool.h>\n',
-                   '#include <stdint.h>\n#include <stdbool.h>\n#include <stdio.h>\n#include <string.h>\n')
-
-          patch(F, 'static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {\n'
-                   '    //printf("flushing %d tris\\n", buf_vbo_num_tris);\n'
-                   '    glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);\n'
-                   '    glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);\n}\n',
-                   '// Subida de vertices con un buffer en anillo de memoria mapeada persistente (GL_EXT_buffer_storage).\n'
-                   '// Evita reservar un buffer nuevo (glBufferData) en cada llamada de dibujo, lo que en algunos\n'
-                   '// controladores moviles (p. ej. PowerVR) es muy caro. Si la extension no esta disponible, o si existe\n'
-                   '// el archivo legacy_upload.txt en la carpeta del juego, se usa el metodo clasico.\n'
-                   '#define RING_SIZE (8 * 1024 * 1024)\n'
-                   'typedef void (*GfxBufferStorageFn)(GLenum, GLsizeiptr, const void *, GLbitfield);\n'
-                   'static bool sRingInitTried = false;\n'
-                   'static GLuint sRingVbo = 0;\n'
-                   'static uint8_t *sRingPtr = NULL;\n'
-                   'static size_t sRingOffset = 0;\n\n'
-                   'static void gfx_opengl_ring_init(void) {\n'
-                   '    sRingInitTried = true;\n'
-                   '    FILE *f = fopen("/storage/emulated/0/' + APP + '/legacy_upload.txt", "r");\n'
-                   '    if (f != NULL) {\n'
-                   '        fclose(f);\n'
-                   '        printf("UPLOAD clasico (forzado por legacy_upload.txt)\\n");\n'
-                   '        fflush(stdout);\n'
-                   '        return;\n'
-                   '    }\n'
-                   '    const char *ext = (const char *) glGetString(GL_EXTENSIONS);\n'
-                   '    GfxBufferStorageFn storage = NULL;\n'
-                   '    if (ext != NULL && strstr(ext, "GL_EXT_buffer_storage") != NULL) {\n'
-                   '        storage = (GfxBufferStorageFn) SDL_GL_GetProcAddress("glBufferStorageEXT");\n'
-                   '    }\n'
-                   '    if (storage == NULL) {\n'
-                   '        printf("UPLOAD clasico (GL_EXT_buffer_storage no disponible)\\n");\n'
-                   '        fflush(stdout);\n'
-                   '        return;\n'
-                   '    }\n'
-                   '    GLuint vbo = 0;\n'
-                   '    glGenBuffers(1, &vbo);\n'
-                   '    glBindBuffer(GL_ARRAY_BUFFER, vbo);\n'
-                   '    storage(GL_ARRAY_BUFFER, RING_SIZE, NULL, 0x0002 | 0x0040 | 0x0080);\n'
-                   '    uint8_t *ptr = (uint8_t *) glMapBufferRange(GL_ARRAY_BUFFER, 0, RING_SIZE, 0x0002 | 0x0040 | 0x0080);\n'
-                   '    if (ptr == NULL) {\n'
-                   '        glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);\n'
-                   '        glDeleteBuffers(1, &vbo);\n'
-                   '        printf("UPLOAD clasico (no se pudo mapear el buffer persistente)\\n");\n'
-                   '        fflush(stdout);\n'
-                   '        return;\n'
-                   '    }\n'
-                   '    sRingVbo = vbo;\n'
-                   '    sRingPtr = ptr;\n'
-                   '    sRingOffset = 0;\n'
-                   '    if (opengl_prg != NULL) { gfx_opengl_vertex_array_set_attribs(opengl_prg); }\n'
-                   '    printf("UPLOAD persistente activo (anillo de %d MB)\\n", RING_SIZE / (1024 * 1024));\n'
-                   '    fflush(stdout);\n'
-                   '}\n\n'
-                   'static void gfx_opengl_draw_triangles(float buf_vbo[], size_t buf_vbo_len, size_t buf_vbo_num_tris) {\n'
-                   '    if (!sRingInitTried) { gfx_opengl_ring_init(); }\n'
-                   '    if (sRingPtr == NULL) {\n'
-                   '        glBufferData(GL_ARRAY_BUFFER, sizeof(float) * buf_vbo_len, buf_vbo, GL_STREAM_DRAW);\n'
-                   '        glDrawArrays(GL_TRIANGLES, 0, 3 * buf_vbo_num_tris);\n'
-                   '        return;\n'
-                   '    }\n'
-                   '    size_t bytes = sizeof(float) * buf_vbo_len;\n'
-                   '    size_t verts = 3 * buf_vbo_num_tris;\n'
-                   '    size_t stride = bytes / verts;\n'
-                   '    size_t off = ((sRingOffset + stride - 1) / stride) * stride;\n'
-                   '    if (off + bytes > RING_SIZE) { off = 0; }\n'
-                   '    memcpy(sRingPtr + off, buf_vbo, bytes);\n'
-                   '    glDrawArrays(GL_TRIANGLES, off / stride, verts);\n'
-                   '    sRingOffset = off + bytes;\n'
-                   '}\n')
-
-          patch(F, '    glGenBuffers(1, &opengl_vbo);\n\n    glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);\n',
-                   '    sRingInitTried = false;\n    sRingVbo = 0;\n    sRingPtr = NULL;\n    sRingOffset = 0;\n\n'
-                   '    glGenBuffers(1, &opengl_vbo);\n\n    glBindBuffer(GL_ARRAY_BUFFER, opengl_vbo);\n')
-          PYEOF
-          git diff --stat src/pc/gfx/gfx_opengl.c
-          
       - name: Make del host (genera archivos del juego)
         run: |
           make -j$(nproc) TOUCH_CONTROLS=1 > make.log 2>&1 || {
@@ -613,6 +550,33 @@ jobs:
           git diff --stat
 
       
+      - name: Identidad de la app y carpeta de datos
+        run: |
+          set -e
+          python3 - << 'PYID'
+          import os, re, pathlib
+
+          def sub(path, pat, fn):
+              p = pathlib.Path(path); t = p.read_text()
+              n, c = re.subn(pat, fn, t)
+              assert c >= 1, (path, pat)
+              p.write_text(n)
+
+          sub('platform/app/build.gradle', r'applicationId "[^"]*"', lambda m: 'applicationId "%s"' % os.environ['PKG_ID'])
+          sub('src/pc/platform.h', r'ANDROID_APPNAME "[^"]*"', lambda m: 'ANDROID_APPNAME "%s"' % os.environ['APP_ID'])
+          sub('platform/app/src/main/res/values/strings.xml', r'<string name="app_name">[^<]*</string>', lambda m: '<string name="app_name">%s</string>' % os.environ['APP_NAME'])
+          PYID
+          sed -i "s|/storage/emulated/0/com.maniscat2.sm64coopdx/|/storage/emulated/0/$APP_ID/|" platform/app/jni/crash_log.c platform/app/src/main/java/com/maniscat2/sm64coopdx/sm64coopdxActivity.java
+          grep -n "applicationId" platform/app/build.gradle
+          grep -n "ANDROID_APPNAME" src/pc/platform.h
+          grep -n "app_name" platform/app/src/main/res/values/strings.xml
+          grep -n "storage/emulated" platform/app/jni/crash_log.c platform/app/src/main/java/com/maniscat2/sm64coopdx/sm64coopdxActivity.java
+
+      - name: Distancia de dibujado por defecto (3x)
+        run: |
+          sed -i 's/\(unsigned int configDrawDistance *= \)6;/\13;/' src/pc/configfile.c
+          grep -n "configDrawDistance  *=" src/pc/configfile.c
+
       - name: Gradle (APK de 32 bits)
         run: |
           chmod +x platform/gradlew
